@@ -1,0 +1,10 @@
+node_modules
+dist
+release
+android
+ios
+electron
+ios-plugin
+.git
+.DS_Store
+*.log

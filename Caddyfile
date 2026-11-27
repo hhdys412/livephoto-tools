@@ -1,0 +1,19 @@
+www.hhdys412.ren {
+    encode zstd gzip
+
+    # 1. 访问 /livephoto 时自动补全斜杠，避免相对路径资源加载异常
+    redir /livephoto /livephoto/ permanent
+
+    # 2. /livephoto/* 直接由 Caddy 静态托管（无需额外启动 Nginx 容器）
+    handle_path /livephoto/* {
+        root * /srv/livephoto
+        try_files {path} /index.html
+        file_server
+    }
+
+    # 3. 其他所有路径保持您原有的反向代理配置不变
+    handle {
+        # 替换为您原有的 reverse_proxy 配置，例如：
+        # reverse_proxy your-existing-service:port
+    }
+}

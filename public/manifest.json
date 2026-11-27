@@ -1,0 +1,9 @@
+{
+  "name": "LivePhoto Studio",
+  "short_name": "LivePhoto",
+  "description": "Synthesize iOS Live Photos and Android Motion Photos locally.",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#0f172a",
+  "theme_color": "#0f172a"
+}

@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+release/
+
+# Android build & local machine SDK path
+android/.gradle/
+android/build/
+android/app/build/
+android/capacitor-cordova-android-plugins/build/
+android/local.properties
+*.apk
+*.aab
+
+# iOS build
+ios/App/Pods/
+ios/App/build/
+
+# Logs & OS files
+*.log
+.DS_Store
+.vscode/
+.idea/
