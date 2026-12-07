@@ -1,6 +1,6 @@
 {
   "name": "livephoto-tools",
-  "version": "1.2.4",
+  "version": "1.2.5",
   "description": "Cross-platform Live Photo synthesizer for iOS and Android (Windows, macOS, Linux, iOS, Android)",
   "private": true,
   "type": "module",

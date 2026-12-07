@@ -157,7 +157,7 @@ public class GallerySaverPlugin: CAPPlugin, CAPBridgedPlugin {
             idItem.dataType = kCMMetadataBaseDataType_UTF8 as String
             writer.metadata = [idItem]
 
-            // Video reader & writer
+            // Video reader & writer (decode to BGRA -> encode H.264 for universal Live Photo compatibility)
             let videoReaderOutput = AVAssetReaderTrackOutput(
                 track: videoTrack,
                 outputSettings: [
@@ -165,11 +165,15 @@ public class GallerySaverPlugin: CAPPlugin, CAPBridgedPlugin {
                 ]
             )
             videoReaderOutput.alwaysCopiesSampleData = false
+            guard reader.canAdd(videoReaderOutput) else {
+                completion(NSError(domain: "GallerySaver", code: -3, userInfo: [NSLocalizedDescriptionKey: "Cannot add video reader output"]))
+                return
+            }
             reader.add(videoReaderOutput)
 
             let naturalSize = videoTrack.naturalSize
-            let outWidth = max(2, Int(naturalSize.width) & ~1)
-            let outHeight = max(2, Int(naturalSize.height) & ~1)
+            let outWidth = max(16, Int(abs(naturalSize.width)) & ~1)
+            let outHeight = max(16, Int(abs(naturalSize.height)) & ~1)
             let videoWriterInput = AVAssetWriterInput(
                 mediaType: .video,
                 outputSettings: [
@@ -180,34 +184,25 @@ public class GallerySaverPlugin: CAPPlugin, CAPBridgedPlugin {
             )
             videoWriterInput.expectsMediaDataInRealTime = false
             videoWriterInput.transform = videoTrack.preferredTransform
+            guard writer.canAdd(videoWriterInput) else {
+                completion(NSError(domain: "GallerySaver", code: -4, userInfo: [NSLocalizedDescriptionKey: "Cannot add video writer input"]))
+                return
+            }
             writer.add(videoWriterInput)
 
-            // Optional audio reader & writer
+            // Optional audio track: lossless passthrough (avoids mono/stereo & sample-rate mismatch crashes)
             var audioReaderOutput: AVAssetReaderTrackOutput?
             var audioWriterInput: AVAssetWriterInput?
             if let audioTrack = asset.tracks(withMediaType: .audio).first {
-                let aOut = AVAssetReaderTrackOutput(
-                    track: audioTrack,
-                    outputSettings: [AVFormatIDKey: kAudioFormatLinearPCM]
-                )
+                let aOut = AVAssetReaderTrackOutput(track: audioTrack, outputSettings: nil)
                 aOut.alwaysCopiesSampleData = false
-                if reader.canAdd(aOut) {
+                let aIn = AVAssetWriterInput(mediaType: .audio, outputSettings: nil)
+                aIn.expectsMediaDataInRealTime = false
+                if reader.canAdd(aOut) && writer.canAdd(aIn) {
                     reader.add(aOut)
-                    let aIn = AVAssetWriterInput(
-                        mediaType: .audio,
-                        outputSettings: [
-                            AVFormatIDKey: kAudioFormatMPEG4AAC,
-                            AVNumberOfChannelsKey: 2,
-                            AVSampleRateKey: 44100,
-                            AVEncoderBitRateKey: 128000
-                        ]
-                    )
-                    aIn.expectsMediaDataInRealTime = false
-                    if writer.canAdd(aIn) {
-                        writer.add(aIn)
-                        audioReaderOutput = aOut
-                        audioWriterInput = aIn
-                    }
+                    writer.add(aIn)
+                    audioReaderOutput = aOut
+                    audioWriterInput = aIn
                 }
             }
 
@@ -231,39 +226,59 @@ public class GallerySaverPlugin: CAPPlugin, CAPBridgedPlugin {
             )
             metaInput.expectsMediaDataInRealTime = false
             let metaAdaptor = AVAssetWriterInputMetadataAdaptor(assetWriterInput: metaInput)
+            guard writer.canAdd(metaInput) else {
+                completion(NSError(domain: "GallerySaver", code: -5, userInfo: [NSLocalizedDescriptionKey: "Cannot add metadata input"]))
+                return
+            }
             writer.add(metaInput)
 
             guard reader.startReading(), writer.startWriting() else {
-                completion(reader.error ?? writer.error ?? NSError(domain: "GallerySaver", code: -3, userInfo: [NSLocalizedDescriptionKey: "Failed to start reader/writer"]))
+                completion(reader.error ?? writer.error ?? NSError(domain: "GallerySaver", code: -6, userInfo: [NSLocalizedDescriptionKey: "Failed to start reader/writer"]))
                 return
             }
 
             writer.startSession(atSourceTime: .zero)
 
-            // Write still-image-time = 0 sample at t = 0
-            let stillTimeItem = AVMutableMetadataItem()
-            stillTimeItem.key = "com.apple.quicktime.still-image-time" as (NSCopying & NSObjectProtocol)
-            stillTimeItem.keySpace = .quickTimeMetadata
-            stillTimeItem.value = NSNumber(value: 0)
-            stillTimeItem.dataType = kCMMetadataBaseDataType_SInt8 as String
-            let metaGroup = AVTimedMetadataGroup(
-                items: [stillTimeItem],
-                timeRange: CMTimeRange(start: .zero, duration: CMTime(value: 1, timescale: 30))
-            )
-            metaAdaptor.append(metaGroup)
-            metaInput.markAsFinished()
-
             let group = DispatchGroup()
 
+            // 1. Metadata track (wait for isReadyForMoreMediaData, write once)
             group.enter()
+            var metaFinished = false
+            let metaQueue = DispatchQueue(label: "com.livephototools.metaQueue")
+            metaInput.requestMediaDataWhenReady(on: metaQueue) {
+                if metaFinished { return }
+                if metaInput.isReadyForMoreMediaData {
+                    let stillTimeItem = AVMutableMetadataItem()
+                    stillTimeItem.key = "com.apple.quicktime.still-image-time" as (NSCopying & NSObjectProtocol)
+                    stillTimeItem.keySpace = .quickTimeMetadata
+                    stillTimeItem.value = NSNumber(value: 0)
+                    stillTimeItem.dataType = kCMMetadataBaseDataType_SInt8 as String
+                    let metaGroup = AVTimedMetadataGroup(
+                        items: [stillTimeItem],
+                        timeRange: CMTimeRange(start: .zero, duration: CMTime(value: 1, timescale: 30))
+                    )
+                    metaAdaptor.append(metaGroup)
+                    metaFinished = true
+                    metaInput.markAsFinished()
+                    group.leave()
+                }
+            }
+
+            // 2. Video track (guarded against duplicate markAsFinished / group.leave)
+            group.enter()
+            var videoFinished = false
             let videoQueue = DispatchQueue(label: "com.livephototools.videoQueue")
             videoWriterInput.requestMediaDataWhenReady(on: videoQueue) {
-                while videoWriterInput.isReadyForMoreMediaData {
+                while !videoFinished && videoWriterInput.isReadyForMoreMediaData {
                     if let sample = videoReaderOutput.copyNextSampleBuffer() {
-                        if !videoWriterInput.append(sample) {
+                        if writer.status != .writing || !videoWriterInput.append(sample) {
+                            videoFinished = true
+                            videoWriterInput.markAsFinished()
+                            group.leave()
                             break
                         }
                     } else {
+                        videoFinished = true
                         videoWriterInput.markAsFinished()
                         group.leave()
                         break
@@ -271,16 +286,22 @@ public class GallerySaverPlugin: CAPPlugin, CAPBridgedPlugin {
                 }
             }
 
+            // 3. Optional audio track (guarded against duplicate markAsFinished / group.leave)
             if let aOut = audioReaderOutput, let aIn = audioWriterInput {
                 group.enter()
+                var audioFinished = false
                 let audioQueue = DispatchQueue(label: "com.livephototools.audioQueue")
                 aIn.requestMediaDataWhenReady(on: audioQueue) {
-                    while aIn.isReadyForMoreMediaData {
+                    while !audioFinished && aIn.isReadyForMoreMediaData {
                         if let sample = aOut.copyNextSampleBuffer() {
-                            if !aIn.append(sample) {
+                            if writer.status != .writing || !aIn.append(sample) {
+                                audioFinished = true
+                                aIn.markAsFinished()
+                                group.leave()
                                 break
                             }
                         } else {
+                            audioFinished = true
                             aIn.markAsFinished()
                             group.leave()
                             break
@@ -294,7 +315,7 @@ public class GallerySaverPlugin: CAPPlugin, CAPBridgedPlugin {
                     if writer.status == .completed {
                         completion(nil)
                     } else {
-                        completion(writer.error ?? NSError(domain: "GallerySaver", code: -4, userInfo: [NSLocalizedDescriptionKey: "AVAssetWriter failed"]))
+                        completion(writer.error ?? reader.error ?? NSError(domain: "GallerySaver", code: -7, userInfo: [NSLocalizedDescriptionKey: "AVAssetWriter failed"]))
                     }
                 }
             }
