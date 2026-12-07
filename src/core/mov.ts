@@ -700,3 +700,400 @@ export function trimVideoFront(videoBytes: Uint8Array, maxDurationSeconds = 3): 
     trimmed: true,
   };
 }
+
+/**
+ * Read total video duration in seconds from MP4/MOV `moov/mvhd`.
+ */
+export function getVideoDuration(videoBytes: Uint8Array): number {
+  const topAtoms = parseAtoms(videoBytes);
+  const moovAtom = topAtoms.find((a) => a.type === 'moov');
+  if (!moovAtom) return 0;
+  const moovChildren = parseAtoms(moovAtom.data, moovAtom.headerSize, moovAtom.data.length);
+  const mvhdAtom = moovChildren.find((c) => c.type === 'mvhd');
+  if (!mvhdAtom) return 0;
+  const { timescale, duration } = readTimescaleAndDuration(mvhdAtom.data);
+  return timescale > 0 ? duration / timescale : 0;
+}
+
+function expandStts(sttsData: Uint8Array): number[] {
+  const view = new DataView(sttsData.buffer, sttsData.byteOffset, sttsData.byteLength);
+  const entryCount = view.getUint32(12, false);
+  const deltas: number[] = [];
+  for (let i = 0; i < entryCount; i++) {
+    const pos = 16 + i * 8;
+    if (pos + 8 > sttsData.length) break;
+    const count = view.getUint32(pos, false);
+    const delta = view.getUint32(pos + 4, false);
+    for (let j = 0; j < count; j++) deltas.push(delta);
+  }
+  return deltas;
+}
+
+function buildSttsFromDeltas(versionFlags: number, deltas: number[]): Uint8Array {
+  const runs: Array<{ count: number; delta: number }> = [];
+  for (const d of deltas) {
+    const prev = runs[runs.length - 1];
+    if (prev && prev.delta === d) prev.count++;
+    else runs.push({ count: 1, delta: d });
+  }
+  const payload = new Uint8Array(8 + runs.length * 8);
+  const view = new DataView(payload.buffer);
+  view.setUint32(0, versionFlags, false);
+  view.setUint32(4, runs.length, false);
+  for (let i = 0; i < runs.length; i++) {
+    view.setUint32(8 + i * 8, runs[i].count, false);
+    view.setUint32(12 + i * 8, runs[i].delta, false);
+  }
+  return makeAtom('stts', payload);
+}
+
+function sliceCttsRange(cttsData: Uint8Array, firstIdx0: number, count: number): Uint8Array {
+  const view = new DataView(cttsData.buffer, cttsData.byteOffset, cttsData.byteLength);
+  const entryCount = view.getUint32(12, false);
+  const offsets: number[] = [];
+  for (let i = 0; i < entryCount; i++) {
+    const pos = 16 + i * 8;
+    if (pos + 8 > cttsData.length) break;
+    const c = view.getUint32(pos, false);
+    const off = view.getUint32(pos + 4, false);
+    for (let j = 0; j < c; j++) offsets.push(off);
+  }
+  const sliced = offsets.slice(firstIdx0, firstIdx0 + count);
+  const runs: Array<{ count: number; offset: number }> = [];
+  for (const o of sliced) {
+    const prev = runs[runs.length - 1];
+    if (prev && prev.offset === o) prev.count++;
+    else runs.push({ count: 1, offset: o });
+  }
+  const payload = new Uint8Array(8 + runs.length * 8);
+  const outView = new DataView(payload.buffer);
+  outView.setUint32(0, view.getUint32(8, false), false);
+  outView.setUint32(4, runs.length, false);
+  for (let i = 0; i < runs.length; i++) {
+    outView.setUint32(8 + i * 8, runs[i].count, false);
+    outView.setUint32(12 + i * 8, runs[i].offset, false);
+  }
+  return makeAtom('ctts', payload);
+}
+
+function readStssSamples(stssData: Uint8Array): number[] {
+  const view = new DataView(stssData.buffer, stssData.byteOffset, stssData.byteLength);
+  const count = view.getUint32(12, false);
+  const out: number[] = [];
+  for (let i = 0; i < count; i++) {
+    const pos = 16 + i * 4;
+    if (pos + 4 > stssData.length) break;
+    out.push(view.getUint32(pos, false)); // 1-based
+  }
+  return out;
+}
+
+function readAllSampleSizes(stszData: Uint8Array): { fixedSize: number; sizes: number[] } {
+  const view = new DataView(stszData.buffer, stszData.byteOffset, stszData.byteLength);
+  const fixedSize = view.getUint32(12, false);
+  const count = view.getUint32(16, false);
+  const sizes: number[] = [];
+  if (fixedSize > 0) {
+    for (let i = 0; i < count; i++) sizes.push(fixedSize);
+  } else {
+    for (let i = 0; i < count; i++) {
+      const pos = 20 + i * 4;
+      sizes.push(pos + 4 <= stszData.length ? view.getUint32(pos, false) : 0);
+    }
+  }
+  return { fixedSize, sizes };
+}
+
+function computeAllSampleOffsets(stscData: Uint8Array, chunkAtom: Atom, sizes: number[]): number[] {
+  const stscView = new DataView(stscData.buffer, stscData.byteOffset, stscData.byteLength);
+  const stscCount = stscView.getUint32(12, false);
+  const runs: Array<{ firstChunk: number; samplesPerChunk: number }> = [];
+  for (let i = 0; i < stscCount; i++) {
+    const pos = 16 + i * 12;
+    if (pos + 12 > stscData.length) break;
+    runs.push({
+      firstChunk: stscView.getUint32(pos, false),
+      samplesPerChunk: stscView.getUint32(pos + 4, false),
+    });
+  }
+
+  const chunkView = new DataView(chunkAtom.data.buffer, chunkAtom.data.byteOffset, chunkAtom.data.byteLength);
+  const is64 = chunkAtom.type === 'co64';
+  const totalChunks = chunkView.getUint32(12, false);
+  const chunkOffsets: number[] = [];
+  for (let i = 0; i < totalChunks; i++) {
+    chunkOffsets.push(is64 ? readUint64BE(chunkView, 16 + i * 8) : chunkView.getUint32(16 + i * 4, false));
+  }
+
+  const sampleOffsets: number[] = [];
+  let sampleIdx = 0;
+  for (let chunkNum = 1; chunkNum <= totalChunks && sampleIdx < sizes.length; chunkNum++) {
+    let run = runs[0];
+    for (let r = 0; r < runs.length; r++) {
+      if (runs[r].firstChunk <= chunkNum) run = runs[r];
+      else break;
+    }
+    if (!run) break;
+    let curOff = chunkOffsets[chunkNum - 1];
+    for (let s = 0; s < run.samplesPerChunk && sampleIdx < sizes.length; s++) {
+      sampleOffsets.push(curOff);
+      curOff += sizes[sampleIdx];
+      sampleIdx++;
+    }
+  }
+  return sampleOffsets;
+}
+
+/**
+ * Losslessly slice an MP4/MOV video to `[startSec, endSec]` by snapping the start to the
+ * nearest keyframe (sync sample in `stss`), rebuilding compact sample tables, and packing
+ * only the kept samples into a fast-start (`ftyp` + `moov` + `mdat`) MP4.
+ */
+export function sliceVideoSegment(
+  videoBytes: Uint8Array,
+  startSec: number,
+  endSec: number
+): Uint8Array {
+  if (startSec <= 0.05) {
+    return trimVideoFront(videoBytes, Math.max(0.5, endSec)).bytes;
+  }
+
+  const topAtoms = parseAtoms(videoBytes);
+  const ftypAtom = topAtoms.find((a) => a.type === 'ftyp');
+  const moovAtom = topAtoms.find((a) => a.type === 'moov');
+  if (!moovAtom) {
+    throw new Error('Invalid video file: missing MP4/MOV moov atom');
+  }
+
+  const moovChildren = parseAtoms(moovAtom.data, moovAtom.headerSize, moovAtom.data.length);
+  const mvhdAtom = moovChildren.find((c) => c.type === 'mvhd');
+  if (!mvhdAtom) return videoBytes;
+  const { timescale: mvhdTimescale } = readTimescaleAndDuration(mvhdAtom.data);
+  if (mvhdTimescale <= 0) return videoBytes;
+
+  // Step 1: Determine keyframe-aligned start time from the primary video track (with stss)
+  let alignedStartSec = Math.max(0, startSec);
+  for (const child of moovChildren) {
+    if (child.type !== 'trak') continue;
+    const trakChildren = parseAtoms(child.data, child.headerSize, child.data.length);
+    const mdiaAtom = trakChildren.find((c) => c.type === 'mdia');
+    if (!mdiaAtom) continue;
+    const mdiaChildren = parseAtoms(mdiaAtom.data, mdiaAtom.headerSize, mdiaAtom.data.length);
+    const mdhdAtom = mdiaChildren.find((c) => c.type === 'mdhd');
+    const minfAtom = mdiaChildren.find((c) => c.type === 'minf');
+    if (!mdhdAtom || !minfAtom) continue;
+    const minfChildren = parseAtoms(minfAtom.data, minfAtom.headerSize, minfAtom.data.length);
+    const stblAtom = minfChildren.find((c) => c.type === 'stbl');
+    if (!stblAtom) continue;
+    const stblChildren = parseAtoms(stblAtom.data, stblAtom.headerSize, stblAtom.data.length);
+    const sttsAtom = stblChildren.find((c) => c.type === 'stts');
+    const stssAtom = stblChildren.find((c) => c.type === 'stss');
+    if (!sttsAtom || !stssAtom) continue;
+
+    const { timescale } = readTimescaleAndDuration(mdhdAtom.data);
+    if (timescale <= 0) continue;
+    const deltas = expandStts(sttsAtom.data);
+    const targetStartTicks = Math.floor(startSec * timescale);
+    let acc = 0;
+    let startIdx1 = 1;
+    for (let i = 0; i < deltas.length; i++) {
+      if (acc >= targetStartTicks) {
+        startIdx1 = i + 1;
+        break;
+      }
+      acc += deltas[i];
+      startIdx1 = i + 1;
+    }
+
+    const syncSamples = readStssSamples(stssAtom.data);
+    let keySample1 = 1;
+    for (const s of syncSamples) {
+      if (s <= startIdx1) keySample1 = s;
+      else break;
+    }
+
+    let keyTicks = 0;
+    for (let i = 0; i < keySample1 - 1 && i < deltas.length; i++) {
+      keyTicks += deltas[i];
+    }
+    alignedStartSec = keyTicks / timescale;
+    break;
+  }
+
+  const mdatChunks: Uint8Array[] = [];
+  let currentMdatOffset = 0;
+  let maxTrackMovieDur = 0;
+
+  const newMoovChildren = moovChildren.map((child) => {
+    if (child.type !== 'trak') return child.data;
+
+    const trakChildren = parseAtoms(child.data, child.headerSize, child.data.length);
+    const mdiaAtom = trakChildren.find((c) => c.type === 'mdia');
+    if (!mdiaAtom) return child.data;
+    const mdiaChildren = parseAtoms(mdiaAtom.data, mdiaAtom.headerSize, mdiaAtom.data.length);
+    const mdhdAtom = mdiaChildren.find((c) => c.type === 'mdhd');
+    const minfAtom = mdiaChildren.find((c) => c.type === 'minf');
+    if (!mdhdAtom || !minfAtom) return child.data;
+
+    const { timescale: mdhdTimescale } = readTimescaleAndDuration(mdhdAtom.data);
+    if (mdhdTimescale <= 0) return child.data;
+
+    const minfChildren = parseAtoms(minfAtom.data, minfAtom.headerSize, minfAtom.data.length);
+    const stblAtom = minfChildren.find((c) => c.type === 'stbl');
+    if (!stblAtom) return child.data;
+    const stblChildren = parseAtoms(stblAtom.data, stblAtom.headerSize, stblAtom.data.length);
+    const sttsAtom = stblChildren.find((c) => c.type === 'stts');
+    const stszAtom = stblChildren.find((c) => c.type === 'stsz');
+    const stscAtom = stblChildren.find((c) => c.type === 'stsc');
+    const chunkAtom = stblChildren.find((c) => c.type === 'stco' || c.type === 'co64');
+    if (!sttsAtom || !stszAtom || !stscAtom || !chunkAtom) return child.data;
+
+    const deltas = expandStts(sttsAtom.data);
+    const startTicks = Math.floor(alignedStartSec * mdhdTimescale);
+    const endTicks = Math.ceil(endSec * mdhdTimescale);
+
+    let acc = 0;
+    let firstIdx0 = 0;
+    let foundStart = false;
+    let lastIdx0 = deltas.length - 1;
+    for (let i = 0; i < deltas.length; i++) {
+      if (!foundStart && acc >= startTicks) {
+        firstIdx0 = i;
+        foundStart = true;
+      }
+      acc += deltas[i];
+      if (foundStart && acc >= endTicks) {
+        lastIdx0 = i;
+        break;
+      }
+    }
+    if (!foundStart) {
+      firstIdx0 = Math.max(0, deltas.length - 1);
+      lastIdx0 = firstIdx0;
+    }
+
+    const keptDeltas = deltas.slice(firstIdx0, lastIdx0 + 1);
+    const keptCount = keptDeltas.length;
+    const actualMediaDur = keptDeltas.reduce((s, d) => s + d, 0);
+
+    const { fixedSize, sizes } = readAllSampleSizes(stszAtom.data);
+    const allOffsets = computeAllSampleOffsets(stscAtom.data, chunkAtom, sizes);
+
+    const keptSizes = sizes.slice(firstIdx0, firstIdx0 + keptCount);
+    const newSampleRelOffsets: number[] = [];
+
+    for (let i = 0; i < keptCount; i++) {
+      const srcIdx = firstIdx0 + i;
+      const srcOff = allOffsets[srcIdx] ?? 0;
+      const sz = keptSizes[i] ?? 0;
+      newSampleRelOffsets.push(currentMdatOffset);
+      if (sz > 0 && srcOff + sz <= videoBytes.length) {
+        mdatChunks.push(videoBytes.subarray(srcOff, srcOff + sz));
+        currentMdatOffset += sz;
+      }
+    }
+
+    // Build stts
+    const sttsView = new DataView(sttsAtom.data.buffer, sttsAtom.data.byteOffset, sttsAtom.data.byteLength);
+    const newStts = buildSttsFromDeltas(sttsView.getUint32(8, false), keptDeltas);
+
+    // Build stsz
+    const stszView = new DataView(stszAtom.data.buffer, stszAtom.data.byteOffset, stszAtom.data.byteLength);
+    let newStsz: Uint8Array;
+    if (fixedSize > 0) {
+      const p = new Uint8Array(12);
+      const pv = new DataView(p.buffer);
+      pv.setUint32(0, stszView.getUint32(8, false), false);
+      pv.setUint32(4, fixedSize, false);
+      pv.setUint32(8, keptCount, false);
+      newStsz = makeAtom('stsz', p);
+    } else {
+      const p = new Uint8Array(12 + keptCount * 4);
+      const pv = new DataView(p.buffer);
+      pv.setUint32(0, stszView.getUint32(8, false), false);
+      pv.setUint32(4, 0, false);
+      pv.setUint32(8, keptCount, false);
+      for (let i = 0; i < keptCount; i++) pv.setUint32(12 + i * 4, keptSizes[i], false);
+      newStsz = makeAtom('stsz', p);
+    }
+
+    // Build stsc (1 sample per chunk -> 1 compact entry)
+    const stscPayload = new Uint8Array(20);
+    const stscOutView = new DataView(stscPayload.buffer);
+    stscOutView.setUint32(0, 0, false);
+    stscOutView.setUint32(4, 1, false);
+    stscOutView.setUint32(8, 1, false); // first_chunk = 1
+    stscOutView.setUint32(12, 1, false); // samples_per_chunk = 1
+    stscOutView.setUint32(16, 1, false); // desc_idx = 1
+    const newStsc = makeAtom('stsc', stscPayload);
+
+    // Build stco (relative to mdat payload start; shifted below once moov size is finalized)
+    const stcoPayload = new Uint8Array(8 + keptCount * 4);
+    const stcoOutView = new DataView(stcoPayload.buffer);
+    stcoOutView.setUint32(0, 0, false);
+    stcoOutView.setUint32(4, keptCount, false);
+    for (let i = 0; i < keptCount; i++) {
+      stcoOutView.setUint32(8 + i * 4, newSampleRelOffsets[i], false);
+    }
+    const newStco = makeAtom('stco', stcoPayload);
+
+    const newStblChildren = stblChildren.map((sc) => {
+      if (sc.type === 'stts') return newStts;
+      if (sc.type === 'stsz') return newStsz;
+      if (sc.type === 'stsc') return newStsc;
+      if (sc.type === 'stco' || sc.type === 'co64') return newStco;
+      if (sc.type === 'ctts') return sliceCttsRange(sc.data, firstIdx0, keptCount);
+      if (sc.type === 'stss') {
+        const origSync = readStssSamples(sc.data);
+        const rebased = origSync
+          .filter((s) => s >= firstIdx0 + 1 && s <= firstIdx0 + keptCount)
+          .map((s) => s - firstIdx0);
+        if (rebased.length === 0 || rebased[0] !== 1) rebased.unshift(1);
+        const p = new Uint8Array(8 + rebased.length * 4);
+        const pv = new DataView(p.buffer);
+        pv.setUint32(0, 0, false);
+        pv.setUint32(4, rebased.length, false);
+        for (let i = 0; i < rebased.length; i++) pv.setUint32(8 + i * 4, rebased[i], false);
+        return makeAtom('stss', p);
+      }
+      return sc.data;
+    });
+
+    const newStbl = makeAtom('stbl', concatBytes(...newStblChildren));
+    const newMinf = makeAtom('minf', concatBytes(...minfChildren.map((mc) => (mc.type === 'stbl' ? newStbl : mc.data))));
+    const newMdhd = updateTimescaleDuration(mdhdAtom.data, actualMediaDur);
+    const newMdia = makeAtom(
+      'mdia',
+      concatBytes(...mdiaChildren.map((mc) => (mc.type === 'mdhd' ? newMdhd : mc.type === 'minf' ? newMinf : mc.data)))
+    );
+
+    const newTrackMovieDur = Math.round((actualMediaDur / mdhdTimescale) * mvhdTimescale);
+    if (newTrackMovieDur > maxTrackMovieDur) maxTrackMovieDur = newTrackMovieDur;
+
+    // Drop old edts so playback starts cleanly at sample 0 of the new slice
+    const newTrakChildren = trakChildren
+      .filter((tc) => tc.type !== 'edts')
+      .map((tc) => {
+        if (tc.type === 'tkhd') return updateTkhdDuration(tc.data, newTrackMovieDur);
+        if (tc.type === 'mdia') return newMdia;
+        return tc.data;
+      });
+
+    return makeAtom('trak', concatBytes(...newTrakChildren));
+  });
+
+  const finalMoovChildren = newMoovChildren.map((buf, idx) =>
+    moovChildren[idx].type === 'mvhd' ? updateTimescaleDuration(buf, maxTrackMovieDur) : buf
+  );
+  const newMoov = makeAtom('moov', concatBytes(...finalMoovChildren));
+
+  const ftypBytes =
+    ftypAtom?.data ??
+    makeAtom('ftyp', new Uint8Array([0x69, 0x73, 0x6f, 0x6d, 0, 0, 2, 0, 0x69, 0x73, 0x6f, 0x6d, 0x6d, 0x70, 0x34, 0x31]));
+
+  const mdatPayloadStart = ftypBytes.length + newMoov.length + 8;
+  shiftChunkOffsetsInPlace(newMoov, 8, newMoov.length, mdatPayloadStart);
+
+  const newMdat = makeAtom('mdat', concatBytes(...mdatChunks));
+  return concatBytes(ftypBytes, newMoov, newMdat);
+}

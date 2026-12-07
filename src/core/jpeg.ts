@@ -179,6 +179,25 @@ export function extractEmbeddedVideoFromMotionPhoto(bytes: Uint8Array): Uint8Arr
     // Fall through to binary signature scan
   }
 
+  // Strategy 1b: Huawei / HarmonyOS 40-byte `LIVE_<videoLength>` footer
+  // Real HarmonyOS layout: [JPEG] + [MP4 (videoLength)] + [20B coverField] + [20B "LIVE_<videoLength>"]
+  if (bytes.length > 56) {
+    const tailStr = new TextDecoder('latin1').decode(bytes.subarray(bytes.length - 20));
+    const match = tailStr.match(/^LIVE_(\d+)/);
+    if (match) {
+      const liveVal = parseInt(match[1], 10);
+      const startStandard = bytes.length - 40 - liveVal;
+      if (liveVal > 0 && startStandard > 0 && isValidMp4At(bytes, startStandard)) {
+        return bytes.slice(startStandard, bytes.length - 40);
+      }
+      // Fallback for legacy trailers where liveVal included the 40-byte footer
+      const startWithFooter = bytes.length - liveVal;
+      if (liveVal > 40 && startWithFooter > 0 && isValidMp4At(bytes, startWithFooter)) {
+        return bytes.slice(startWithFooter, bytes.length - 40);
+      }
+    }
+  }
+
   // Strategy 2: Scan for embedded MP4 `ftyp` box after JPEG header
   for (let i = 128; i <= bytes.length - 16; i++) {
     if (
@@ -189,12 +208,61 @@ export function extractEmbeddedVideoFromMotionPhoto(bytes: Uint8Array): Uint8Arr
     ) {
       const start = i - 4;
       if (isValidMp4At(bytes, start)) {
+        // If this is a Huawei/HarmonyOS Live Photo ending with 40-byte `LIVE_<offset>` footer, strip the footer
+        if (bytes.length - start > 40) {
+          const tailStr = new TextDecoder('latin1').decode(bytes.subarray(bytes.length - 20));
+          if (/^LIVE_\d+/.test(tailStr)) {
+            return bytes.slice(start, bytes.length - 40);
+          }
+        }
         return bytes.slice(start);
       }
     }
   }
 
   return null;
+}
+
+/**
+ * Create a Huawei / HarmonyOS 2.0-4.0 Moving Picture (Live Photo).
+ * Format: [JPEG with preserved EXIF Orientation] + [MP4 video bytes] + [40-byte Huawei LIVE_ footer]
+ * where bytes 0..19 are cover info ("0:0" right-padded with spaces to 20 bytes)
+ * and bytes 20..39 are "LIVE_<videoLength + 40>" right-padded with spaces to 20 bytes.
+ */
+export function createHuaweiLivePhoto(jpegBytes: Uint8Array, videoBytes: Uint8Array): Uint8Array {
+  const cleanJpeg = stripEmbeddedVideoFromJpeg(jpegBytes);
+  const orientation = extractJpegOrientation(cleanJpeg);
+  const { segments, tail } = parseJpeg(cleanJpeg);
+  const filtered = segments.filter(
+    (s) =>
+      !(
+        s.marker === 0xe1 &&
+        (startsWithAscii(s.data, 'http://ns.adobe.com/xap/1.0/\0') ||
+          startsWithAscii(s.data, 'Exif\0\0'))
+      )
+  );
+  // Minimal clean EXIF preserving Orientation (0x0112)
+  const tiff = new Uint8Array(26);
+  const view = new DataView(tiff.buffer);
+  tiff[0] = 0x4d;
+  tiff[1] = 0x4d;
+  writeUint16BE(view, 2, 0x002a);
+  writeUint32BE(view, 4, 8);
+  writeUint16BE(view, 8, 1);
+  writeUint16BE(view, 10, 0x0112);
+  writeUint16BE(view, 12, 3);
+  writeUint32BE(view, 14, 1);
+  writeUint16BE(view, 18, orientation);
+  writeUint32BE(view, 22, 0);
+  const exifData = concatBytes(new Uint8Array([0x45, 0x78, 0x69, 0x66, 0x00, 0x00]), tiff);
+
+  const jpegWithExif = serializeJpeg([{ marker: 0xe1, data: exifData }, ...filtered], tail);
+
+  const coverField = '0:0'.padEnd(20, ' ');
+  const liveField = `LIVE_${videoBytes.length}`.padEnd(20, ' ');
+  const footer = asciiBytes(coverField + liveField, false);
+
+  return concatBytes(jpegWithExif, videoBytes, footer);
 }
 
 /**

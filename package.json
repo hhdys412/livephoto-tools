@@ -1,6 +1,6 @@
 {
   "name": "livephoto-tools",
-  "version": "1.0.0",
+  "version": "1.2.3",
   "description": "Cross-platform Live Photo synthesizer for iOS and Android (Windows, macOS, Linux, iOS, Android)",
   "private": true,
   "type": "module",
@@ -22,8 +22,10 @@
   "dependencies": {
     "@capacitor/android": "^6.2.4",
     "@capacitor/filesystem": "^6.0.4",
+    "@capacitor/ios": "^6.2.4",
     "@capacitor/share": "^6.0.4",
-    "jszip": "^3.10.1"
+    "jszip": "^3.10.1",
+    "mp4-muxer": "^5.2.2"
   },
   "devDependencies": {
     "@capacitor/cli": "^6.2.0",

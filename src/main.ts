@@ -5,29 +5,51 @@ import { Directory, Filesystem } from '@capacitor/filesystem';
 import { Share } from '@capacitor/share';
 import {
   createAndroidMotionPhoto,
+  createHuaweiLivePhoto,
   createIosLivePhotoJpeg,
   extractEmbeddedVideoFromMotionPhoto,
   isJpeg,
 } from './core/jpeg';
 import { generateContentIdentifier, synthesizeLivePhotoZip } from './core/livephoto';
 import { createIosLivePhotoMov, trimVideoFront } from './core/mov';
+import { mountSlicerUI } from './slicerUI';
 import { fileToJpegBytes } from './utils/imageConverter';
 
 interface GallerySaverPlugin {
+  getDeviceInfo(): Promise<{
+    brand: string;
+    manufacturer: string;
+    isHarmonyOS: boolean;
+    isHuawei: boolean;
+  }>;
+  ensureStoragePermission(): Promise<{ granted: boolean }>;
+  openAppSettings(): Promise<void>;
+  writeBinaryChunk(options: {
+    filename: string;
+    base64: string;
+    directory: 'cache' | 'documents';
+    reset: boolean;
+  }): Promise<{ uri: string }>;
+  saveZipToDownloads(options: { uri: string; filename: string }): Promise<{ path: string }>;
   saveMotionPhoto(options: { uri: string; filename: string }): Promise<{ path: string }>;
   saveIosLivePhoto(options: { imageUri: string; videoUri: string }): Promise<{ saved: boolean }>;
 }
 
 const GallerySaver = registerPlugin<GallerySaverPlugin>('GallerySaver');
 
-type DevicePlatform = 'android' | 'ios' | 'macos' | 'windows' | 'linux';
+type DevicePlatform = 'harmony' | 'android' | 'ios' | 'macos' | 'windows' | 'linux';
+
+let detectedHarmonyNative = false;
 
 function detectDevicePlatform(): DevicePlatform {
+  const ua = navigator.userAgent.toLowerCase();
+  if (detectedHarmonyNative || /harmonyos|hmscore|huawei|honor|hmsbrowser/.test(ua)) {
+    return 'harmony';
+  }
   const capPlatform = Capacitor.getPlatform();
   if (capPlatform === 'android') return 'android';
   if (capPlatform === 'ios') return 'ios';
 
-  const ua = navigator.userAgent.toLowerCase();
   if (/android/.test(ua)) return 'android';
   if (/iphone|ipad|ipod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)) {
     return 'ios';
@@ -39,6 +61,8 @@ function detectDevicePlatform(): DevicePlatform {
 
 function getSaveButtonLabel(platform: DevicePlatform): string {
   switch (platform) {
+    case 'harmony':
+      return '💾 保存到图库（鸿蒙 / 华为动态照片）';
     case 'android':
       return '💾 保存到相册（Android 动态照片）';
     case 'ios':
@@ -101,24 +125,140 @@ function blobToBase64(blob: Blob): Promise<string> {
   });
 }
 
+const CHUNK_SIZE_BYTES = 2 * 1024 * 1024; // 2 MB chunks to keep Android Java heap < 6 MB
+
+function isPermissionError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  const code = (err as { code?: string })?.code ?? '';
+  return (
+    code === 'PERMISSION_DENIED' ||
+    /EACCES|Permission denied|permission/i.test(msg)
+  );
+}
+
+function showPermissionModal(reason: string): void {
+  const existing = document.getElementById('perm-modal-backdrop');
+  if (existing) existing.remove();
+
+  const backdrop = document.createElement('div');
+  backdrop.id = 'perm-modal-backdrop';
+  backdrop.className = 'perm-modal-backdrop';
+  backdrop.innerHTML = `
+    <div class="perm-modal" role="dialog" aria-modal="true">
+      <h3>⚠️ 需要存储 / 相册权限</h3>
+      <p>${reason}</p>
+      <div class="perm-modal-actions">
+        <button type="button" class="btn-secondary" id="perm-cancel-btn">暂不开启</button>
+        <button type="button" class="btn-primary" id="perm-open-settings-btn" style="padding:9px 18px;font-size:0.86rem">前往设置开启</button>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(backdrop);
+
+  backdrop.querySelector('#perm-cancel-btn')?.addEventListener('click', () => backdrop.remove());
+  backdrop.addEventListener('click', (e) => {
+    if (e.target === backdrop) backdrop.remove();
+  });
+  backdrop.querySelector('#perm-open-settings-btn')?.addEventListener('click', async () => {
+    backdrop.remove();
+    if (Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android') {
+      await GallerySaver.openAppSettings().catch(() => {});
+    }
+  });
+}
+
+async function ensureNativePermissionOrPrompt(actionLabel: string): Promise<boolean> {
+  if (!Capacitor.isNativePlatform() || Capacitor.getPlatform() !== 'android') {
+    return true;
+  }
+  try {
+    const res = await GallerySaver.ensureStoragePermission();
+    if (!res.granted) {
+      showPermissionModal(
+        `「${actionLabel}」需要访问设备存储 / 相册权限。请点击下方「前往设置开启」，在应用权限中打开「存储 / 媒体和文件」权限后重试。`
+      );
+      return false;
+    }
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+async function writeBlobNative(
+  blob: Blob,
+  filename: string,
+  directory: 'cache' | 'documents'
+): Promise<string> {
+  if (Capacitor.getPlatform() === 'android') {
+    let uri = '';
+    const total = blob.size;
+    for (let offset = 0; offset < total; offset += CHUNK_SIZE_BYTES) {
+      const chunk = blob.slice(offset, Math.min(offset + CHUNK_SIZE_BYTES, total));
+      const base64 = await blobToBase64(chunk);
+      const res = await GallerySaver.writeBinaryChunk({
+        filename,
+        base64,
+        directory: 'cache',
+        reset: offset === 0,
+      });
+      uri = res.uri;
+    }
+    return uri;
+  }
+
+  const base64 = await blobToBase64(blob);
+  const saved = await Filesystem.writeFile({
+    path: filename,
+    data: base64,
+    directory: directory === 'documents' ? Directory.Documents : Directory.Cache,
+  });
+  return saved.uri;
+}
+
 async function exportZipFile(blob: Blob, filename: string): Promise<string> {
   if (Capacitor.isNativePlatform()) {
-    const base64 = await blobToBase64(blob);
-    const saved = await Filesystem.writeFile({
-      path: filename,
-      data: base64,
-      directory: Directory.Documents,
-    });
-    try {
-      await Share.share({
-        title: filename,
-        url: saved.uri,
-        dialogTitle: '导出 Live Photo ZIP',
-      });
-    } catch {
-      // User dismissed share sheet; file is still saved in Documents
+    const ok = await ensureNativePermissionOrPrompt('导出文件');
+    if (!ok) {
+      throw new Error('未授予存储权限，请先在系统设置中开启');
     }
-    return `Documents/${filename}`;
+
+    try {
+      if (Capacitor.getPlatform() === 'android') {
+        const cacheUri = await writeBlobNative(blob, filename, 'cache');
+        const saved = await GallerySaver.saveZipToDownloads({ uri: cacheUri, filename });
+        try {
+          await Share.share({
+            title: filename,
+            url: cacheUri,
+            dialogTitle: '导出 Live Photo ZIP',
+          });
+        } catch {
+          // User dismissed share sheet; ZIP is already saved to Download/LivePhotoStudio
+        }
+        await Filesystem.deleteFile({ path: filename, directory: Directory.Cache }).catch(() => {});
+        return saved.path;
+      }
+
+      const uri = await writeBlobNative(blob, filename, 'documents');
+      try {
+        await Share.share({
+          title: filename,
+          url: uri,
+          dialogTitle: '导出 Live Photo ZIP',
+        });
+      } catch {
+        // User dismissed share sheet; file is still saved in Documents
+      }
+      return `Documents/${filename}`;
+    } catch (err) {
+      if (isPermissionError(err)) {
+        showPermissionModal(
+          '导出文件时被系统拒绝（权限不足）。请点击下方「前往设置开启」，为 LivePhoto Studio 开启「存储 / 文件和媒体」权限后重试。'
+        );
+      }
+      throw err;
+    }
   }
 
   const url = URL.createObjectURL(blob);
@@ -147,12 +287,21 @@ function render(): void {
           </div>
         </div>
         <div class="badges">
+          <span class="badge">v1.2.3</span>
           <span class="badge">iOS JPG + MOV</span>
-          <span class="badge">Android MotionPhoto</span>
+          <span class="badge">Android / 鸿蒙动态照片</span>
           <span class="badge">ZIP 分类导出</span>
         </div>
       </header>
 
+      <nav class="mode-tabs" role="tablist">
+        <button id="tab-single" class="mode-tab active" type="button">🖼️ 单张实况合成</button>
+        <button id="tab-slicer" class="mode-tab" type="button">✂️ 实况切片（视频切多张）</button>
+      </nav>
+
+      <div id="panel-slicer" style="display:none"></div>
+
+      <div id="panel-single">
       <div class="grid">
         <section class="card">
           <div class="card-title">
@@ -230,8 +379,62 @@ function render(): void {
         </div>
         <div id="status-box" class="status-box"></div>
       </section>
+      </div>
+
+      <section class="card inspect-card">
+        <div class="card-title">
+          <span>🔍 实况格式自检（读取手机原图字节结构）</span>
+          <button id="inspect-copy-btn" class="btn-secondary" type="button" style="display:none">📋 复制结果</button>
+        </div>
+        <label class="extract-livephoto-btn" style="margin-top:0">
+          <input type="file" id="inspect-raw-input" />
+          <span>📂 从文件管理器选择手机相机拍摄的原图（.jpg）进行检测</span>
+        </label>
+        <pre id="inspect-output" class="inspect-output"></pre>
+      </section>
     </div>
   `;
+
+  const tabSingle = document.getElementById('tab-single') as HTMLButtonElement;
+  const tabSlicer = document.getElementById('tab-slicer') as HTMLButtonElement;
+  const panelSingle = document.getElementById('panel-single') as HTMLDivElement;
+  const panelSlicer = document.getElementById('panel-slicer') as HTMLDivElement;
+
+  tabSingle.addEventListener('click', () => {
+    tabSingle.classList.add('active');
+    tabSlicer.classList.remove('active');
+    panelSingle.style.display = 'block';
+    panelSlicer.style.display = 'none';
+  });
+
+  tabSlicer.addEventListener('click', () => {
+    tabSlicer.classList.add('active');
+    tabSingle.classList.remove('active');
+    panelSlicer.style.display = 'block';
+    panelSingle.style.display = 'none';
+  });
+
+  mountSlicerUI(panelSlicer, {
+    detectPlatform: detectDevicePlatform,
+    exportZipFile,
+    blobToBase64,
+    writeCacheBlob: (blob, filename) => writeBlobNative(blob, filename, 'cache'),
+    saveAndroidGallery: async (uri, filename) => {
+      const ok = await ensureNativePermissionOrPrompt('保存到相册');
+      if (!ok) throw new Error('未授予存储权限，请先在系统设置中开启');
+      try {
+        return await GallerySaver.saveMotionPhoto({ uri, filename });
+      } catch (err) {
+        if (isPermissionError(err)) {
+          showPermissionModal(
+            '保存到相册时被系统拒绝（权限不足）。请点击「前往设置开启」，打开「存储 / 媒体和文件」权限后重试。'
+          );
+        }
+        throw err;
+      }
+    },
+    saveIosGallery: (imageUri, videoUri) => GallerySaver.saveIosLivePhoto({ imageUri, videoUri }),
+  });
 
   const imageInput = document.getElementById('image-input') as HTMLInputElement;
   const videoInput = document.getElementById('video-input') as HTMLInputElement;
@@ -254,7 +457,107 @@ function render(): void {
   const saveGalleryBtn = document.getElementById('save-gallery-btn') as HTMLButtonElement;
   const exportBtn = document.getElementById('export-btn') as HTMLButtonElement;
   const statusBox = document.getElementById('status-box') as HTMLDivElement;
-  const currentPlatform = detectDevicePlatform();
+  const inspectInput = document.getElementById('inspect-raw-input') as HTMLInputElement;
+  const inspectOutput = document.getElementById('inspect-output') as HTMLPreElement;
+  const inspectCopyBtn = document.getElementById('inspect-copy-btn') as HTMLButtonElement;
+
+  inspectInput.addEventListener('change', async () => {
+    const file = inspectInput.files?.[0];
+    inspectInput.value = '';
+    if (!file) return;
+
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const total = bytes.length;
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+
+    // Find embedded MP4 ftyp offset
+    let mp4Start = -1;
+    for (let i = 4; i <= bytes.length - 12; i++) {
+      if (bytes[i] === 0x66 && bytes[i + 1] === 0x74 && bytes[i + 2] === 0x79 && bytes[i + 3] === 0x70) {
+        const boxSize = view.getUint32(i - 4, false);
+        if (boxSize >= 16 && boxSize <= 128) {
+          mp4Start = i - 4;
+          break;
+        }
+      }
+    }
+
+    // Parse top-level MP4 boxes starting at mp4Start to find exact end of MP4
+    const mp4Boxes: string[] = [];
+    let mp4End = -1;
+    if (mp4Start >= 0) {
+      let pos = mp4Start;
+      while (pos + 8 <= total) {
+        const sz = view.getUint32(pos, false);
+        const type = String.fromCharCode(bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]);
+        if (sz < 8 || pos + sz > total || !/^[\x20-\x7e]{4}$/.test(type)) break;
+        mp4Boxes.push(`${type}(${sz})`);
+        pos += sz;
+      }
+      mp4End = pos;
+    }
+
+    // Inspect last 80 bytes (ASCII printable + HEX)
+    const tailLen = Math.min(80, total);
+    const tail = bytes.subarray(total - tailLen);
+    const tailAscii = Array.from(tail)
+      .map((b) => (b >= 32 && b <= 126 ? String.fromCharCode(b) : '.'))
+      .join('');
+    const tailHex = Array.from(tail)
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join(' ');
+
+    // Inspect XMP snippet if any
+    const headText = new TextDecoder('latin1').decode(bytes.subarray(0, Math.min(65536, total)));
+    const xmpStart = headText.indexOf('<x:xmpmeta');
+    const xmpEnd = xmpStart >= 0 ? headText.indexOf('</x:xmpmeta>', xmpStart) : -1;
+    const xmpSnippet = xmpStart >= 0 && xmpEnd > xmpStart ? headText.slice(xmpStart, xmpEnd + 12) : '(无 XMP)';
+
+    const report = [
+      `文件名: ${file.name}`,
+      `总大小: ${total} bytes`,
+      `MP4 起始偏移 (ftyp): ${mp4Start}`,
+      `MP4 结束偏移: ${mp4End}`,
+      `纯 MP4 长度 (mp4End - mp4Start): ${mp4Start >= 0 && mp4End > mp4Start ? mp4End - mp4Start : -1}`,
+      `MP4 尾部剩余字节 (total - mp4End): ${mp4End >= 0 ? total - mp4End : -1}`,
+      `total - mp4Start: ${mp4Start >= 0 ? total - mp4Start : -1}`,
+      `MP4 顶层 Boxes: ${mp4Boxes.join(' -> ') || '(未检测到)'}`,
+      `--- 末尾 ${tailLen} 字节 ASCII ---`,
+      tailAscii,
+      `--- 末尾 ${tailLen} 字节 HEX ---`,
+      tailHex,
+      `--- 头部 XMP ---`,
+      xmpSnippet,
+    ].join('\n');
+
+    inspectOutput.textContent = report;
+    inspectOutput.classList.add('visible');
+    inspectCopyBtn.style.display = 'inline-block';
+  });
+
+  inspectCopyBtn.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(inspectOutput.textContent || '');
+      inspectCopyBtn.textContent = '✓ 已复制';
+      setTimeout(() => {
+        inspectCopyBtn.textContent = '📋 复制结果';
+      }, 1500);
+    } catch {
+      inspectCopyBtn.textContent = '请手动长按复制';
+    }
+  });
+
+  // Query native Android BuildEx to detect HarmonyOS / Huawei reliably
+  if (Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android') {
+    GallerySaver.getDeviceInfo()
+      .then((info) => {
+        if (info.isHarmonyOS || info.isHuawei) {
+          detectedHarmonyNative = true;
+          updateUI();
+        }
+      })
+      .catch(() => {});
+  }
 
   function stopPreview(): void {
     state.isPlaying = false;
@@ -331,7 +634,7 @@ function render(): void {
     exportBtn.disabled = !hasBoth || state.busy;
     exportBtn.textContent = state.busy ? '正在处理...' : '导出双端 ZIP';
     saveGalleryBtn.disabled = !hasBoth || state.busy;
-    saveGalleryBtn.textContent = state.busy ? '正在保存...' : getSaveButtonLabel(currentPlatform);
+    saveGalleryBtn.textContent = state.busy ? '正在保存...' : getSaveButtonLabel(detectDevicePlatform());
     playToggleBtn.disabled = !hasVideo;
 
     if (hasImage && state.imageUrl) {
@@ -485,9 +788,10 @@ function render(): void {
 
   saveGalleryBtn.addEventListener('click', async () => {
     if (!state.imageFile || !state.processedVideoBytes || state.busy) return;
+    const currentPlatform = detectDevicePlatform();
     state.busy = true;
     statusBox.className = 'status-box visible';
-    statusBox.textContent = `正在根据当前机型（${currentPlatform.toUpperCase()}）合成并保存...`;
+    statusBox.textContent = `正在根据当前机型（${currentPlatform === 'harmony' ? '鸿蒙 / 华为' : currentPlatform.toUpperCase()}）合成并保存...`;
     updateUI();
 
     try {
@@ -497,37 +801,49 @@ function render(): void {
         '_'
       );
 
-      if (currentPlatform === 'android') {
-        const motionPhotoBytes = createAndroidMotionPhoto(jpegBytes, state.processedVideoBytes);
-        const filename = `MV${baseName}.jpg`;
+      if (currentPlatform === 'harmony' || currentPlatform === 'android') {
+        const isHarmony = currentPlatform === 'harmony';
+        const motionPhotoBytes = isHarmony
+          ? createHuaweiLivePhoto(jpegBytes, state.processedVideoBytes)
+          : createAndroidMotionPhoto(jpegBytes, state.processedVideoBytes);
+        const filename = isHarmony ? `${baseName}.jpg` : `MV${baseName}.jpg`;
         const blob = new Blob([new Uint8Array(motionPhotoBytes)], { type: 'image/jpeg' });
 
         if (Capacitor.isNativePlatform()) {
-          const base64 = await blobToBase64(blob);
-          const tempFile = await Filesystem.writeFile({
-            path: filename,
-            data: base64,
-            directory: Directory.Cache,
-          });
-          const res = await GallerySaver.saveMotionPhoto({
-            uri: tempFile.uri,
-            filename,
-          });
+          const ok = await ensureNativePermissionOrPrompt('保存到相册');
+          if (!ok) {
+            throw new Error('未授予存储权限，请先在系统设置中开启');
+          }
+          const tempUri = await writeBlobNative(blob, filename, 'cache');
+          let res: { path: string };
+          try {
+            res = await GallerySaver.saveMotionPhoto({
+              uri: tempUri,
+              filename,
+            });
+          } catch (err) {
+            if (isPermissionError(err)) {
+              showPermissionModal(
+                '保存到相册时被系统拒绝（权限不足）。请点击「前往设置开启」，打开「存储 / 媒体和文件」权限后重试。'
+              );
+            }
+            throw err;
+          }
           // Clean up temp cache file
           await Filesystem.deleteFile({ path: filename, directory: Directory.Cache }).catch(() => {});
 
           statusBox.className = 'status-box visible success';
           statusBox.innerHTML = `
-            <div><strong>✅ 已直接保存到系统相册（Android 动态照片）</strong></div>
+            <div><strong>✅ 已直接保存到系统图库（${isHarmony ? '鸿蒙 / 华为动态照片' : 'Android 动态照片'}）</strong></div>
             <ul class="result-list">
               <li>🖼️ 保存位置：${res.path}（${formatBytes(motionPhotoBytes.length)}）</li>
-              <li>💡 打开系统「相册」即可直接查看并播放动态照片</li>
+              <li>💡 打开系统「图库 / 相册」即可直接查看并播放动态照片</li>
             </ul>
           `;
         } else {
           await exportZipFile(blob, filename);
           statusBox.className = 'status-box visible success';
-          statusBox.textContent = `✅ 已保存 Android 动态照片：${filename}（${formatBytes(motionPhotoBytes.length)}）`;
+          statusBox.textContent = `✅ 已保存${isHarmony ? '鸿蒙 / 华为' : 'Android '}动态照片：${filename}（${formatBytes(motionPhotoBytes.length)}）`;
         }
       } else if (currentPlatform === 'ios') {
         const contentIdentifier = generateContentIdentifier();

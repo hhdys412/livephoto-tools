@@ -2,13 +2,16 @@ import { describe, expect, it } from 'vitest';
 import JSZip from 'jszip';
 import {
   createAndroidMotionPhoto,
+  createHuaweiLivePhoto,
   createIosLivePhotoJpeg,
   extractEmbeddedVideoFromMotionPhoto,
   extractJpegOrientation,
   stripEmbeddedVideoFromJpeg,
 } from './jpeg';
-import { createIosLivePhotoMov, trimVideoFront } from './mov';
+import { createIosLivePhotoMov, getVideoDuration, sliceVideoSegment, trimVideoFront } from './mov';
 import { synthesizeLivePhotoZip } from './livephoto';
+import { computeSlicePlan } from './slicer';
+import { computeCenterCropRect } from '../utils/videoCropper';
 
 function makeMinimalJpeg(): Uint8Array {
   // SOI + APP0 (JFIF) + SOS + dummy data + EOI
@@ -238,5 +241,147 @@ describe('LivePhoto binary synthesis', () => {
 
     const iosOut = createIosLivePhotoJpeg(portraitJpeg, uuid);
     expect(extractJpegOrientation(iosOut)).toBe(6);
+  });
+
+  it('computes slice plans matching non-overlap, overlap, and skip intro/outro rules', () => {
+    // 49.8s / 3s -> 16 slices (matches reference screenshot)
+    const standard = computeSlicePlan(49.8, {
+      segmentDuration: 3,
+      overlapEnabled: false,
+      overlapInterval: 1,
+      skipIntro: 0,
+      skipOutro: 0,
+      crop3x4: false,
+    });
+    expect(standard.length).toBe(16);
+    expect(standard[0]).toEqual({ index: 1, start: 0, end: 3 });
+    expect(standard[15]).toEqual({ index: 16, start: 45, end: 48 });
+
+    // 5s, 3s segment, 1s overlap -> 0-3, 1-4, 2-5
+    const overlap = computeSlicePlan(5, {
+      segmentDuration: 3,
+      overlapEnabled: true,
+      overlapInterval: 1,
+      skipIntro: 0,
+      skipOutro: 0,
+      crop3x4: false,
+    });
+    expect(overlap.map((r) => [r.start, r.end])).toEqual([
+      [0, 3],
+      [1, 4],
+      [2, 5],
+    ]);
+
+    // 12s, skipIntro=2, skipOutro=1, seg=3 -> 2-5, 5-8, 8-11
+    const skipped = computeSlicePlan(12, {
+      segmentDuration: 3,
+      overlapEnabled: false,
+      overlapInterval: 1,
+      skipIntro: 2,
+      skipOutro: 1,
+      crop3x4: false,
+    });
+    expect(skipped.map((r) => [r.start, r.end])).toEqual([
+      [2, 5],
+      [5, 8],
+      [8, 11],
+    ]);
+  });
+
+  it('slices arbitrary MP4 time ranges and computes even 3:4 portrait crop rectangles', () => {
+    // Build 10s MP4 with 10 samples (1s each) and stss keyframes at 1, 4, 7, 10
+    const ftyp = makeAtom('ftyp', new Uint8Array([0x69, 0x73, 0x6f, 0x6d, 0, 0, 0, 0]));
+    const mvhdPayload = new Uint8Array(100);
+    new DataView(mvhdPayload.buffer).setUint32(12, 1000, false);
+    new DataView(mvhdPayload.buffer).setUint32(16, 10000, false);
+    const mvhd = makeAtom('mvhd', mvhdPayload);
+
+    const tkhdPayload = new Uint8Array(84);
+    new DataView(tkhdPayload.buffer).setUint32(20, 10000, false);
+    const tkhd = makeAtom('tkhd', tkhdPayload);
+
+    const mdhdPayload = new Uint8Array(24);
+    new DataView(mdhdPayload.buffer).setUint32(12, 1000, false);
+    new DataView(mdhdPayload.buffer).setUint32(16, 10000, false);
+    const mdhd = makeAtom('mdhd', mdhdPayload);
+
+    const sttsPayload = new Uint8Array(16);
+    const sttsView = new DataView(sttsPayload.buffer);
+    sttsView.setUint32(4, 1, false);
+    sttsView.setUint32(8, 10, false);
+    sttsView.setUint32(12, 1000, false);
+    const stts = makeAtom('stts', sttsPayload);
+
+    const stssPayload = new Uint8Array(8 + 4 * 4);
+    const stssView = new DataView(stssPayload.buffer);
+    stssView.setUint32(4, 4, false);
+    [1, 4, 7, 10].forEach((k, idx) => stssView.setUint32(8 + idx * 4, k, false));
+    const stss = makeAtom('stss', stssPayload);
+
+    const stszPayload = new Uint8Array(12 + 10 * 4);
+    const stszView = new DataView(stszPayload.buffer);
+    stszView.setUint32(8, 10, false);
+    for (let i = 0; i < 10; i++) stszView.setUint32(12 + i * 4, 4, false);
+    const stsz = makeAtom('stsz', stszPayload);
+
+    const stscPayload = new Uint8Array(20);
+    const stscView = new DataView(stscPayload.buffer);
+    stscView.setUint32(4, 1, false);
+    stscView.setUint32(8, 1, false);
+    stscView.setUint32(12, 1, false);
+    stscView.setUint32(16, 1, false);
+    const stsc = makeAtom('stsc', stscPayload);
+
+    const mdatPayload = new Uint8Array(40);
+    for (let i = 0; i < 40; i++) mdatPayload[i] = i + 1;
+    const mdat = makeAtom('mdat', mdatPayload);
+
+    const mdatDataStart = ftyp.length + 8;
+    const stcoPayload = new Uint8Array(8 + 10 * 4);
+    const stcoView = new DataView(stcoPayload.buffer);
+    stcoView.setUint32(4, 10, false);
+    for (let i = 0; i < 10; i++) stcoView.setUint32(8 + i * 4, mdatDataStart + i * 4, false);
+    const stco = makeAtom('stco', stcoPayload);
+
+    const stbl = makeAtom('stbl', new Uint8Array([...stts, ...stss, ...stsz, ...stsc, ...stco]));
+    const minf = makeAtom('minf', stbl);
+    const mdia = makeAtom('mdia', new Uint8Array([...mdhd, ...minf]));
+    const trak = makeAtom('trak', new Uint8Array([...tkhd, ...mdia]));
+    const moov = makeAtom('moov', new Uint8Array([...mvhd, ...trak]));
+    const mp4 = new Uint8Array([...ftyp, ...mdat, ...moov]);
+
+    const slice = sliceVideoSegment(mp4, 3, 6);
+    expect(getVideoDuration(slice)).toBe(3);
+    expect(slice.length).toBeLessThan(mp4.length);
+
+    // 1920x1080 landscape -> center 3:4 portrait scaled to maxEdge 960 -> 720x960
+    const crop = computeCenterCropRect(1920, 1080, true, 960);
+    expect(crop.sw).toBe(810);
+    expect(crop.sh).toBe(1080);
+    expect(crop.sx).toBe(555);
+    expect(crop.outWidth).toBe(720);
+    expect(crop.outHeight).toBe(960);
+  });
+
+  it('creates HarmonyOS / Huawei Moving Picture with 40-byte LIVE_ footer and extracts it back', () => {
+    const jpeg = makeMinimalJpeg();
+    const mp4 = makeMinimalMp4(false);
+    const hw = createHuaweiLivePhoto(jpeg, mp4);
+
+    // Last 40 bytes: 20-byte cover info + 20-byte "LIVE_<mp4.length>" (pure MP4 byte length)
+    const footer = new TextDecoder('latin1').decode(hw.slice(hw.length - 40));
+    expect(footer.length).toBe(40);
+    expect(footer.startsWith('0:0')).toBe(true);
+    const liveTag = footer.slice(20).trim();
+    expect(liveTag).toBe(`LIVE_${mp4.length}`);
+
+    // Seeking to fileLength - 40 - mp4.length must land exactly on the MP4 ftyp start
+    const extractedSlice = hw.slice(hw.length - 40 - mp4.length, hw.length - 40);
+    expect(Array.from(extractedSlice)).toEqual(Array.from(mp4));
+
+    // extractEmbeddedVideoFromMotionPhoto should also strip the 40-byte footer cleanly
+    const extracted = extractEmbeddedVideoFromMotionPhoto(hw);
+    expect(extracted).not.toBeNull();
+    expect(Array.from(extracted!)).toEqual(Array.from(mp4));
   });
 });
