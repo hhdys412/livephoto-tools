@@ -287,7 +287,7 @@ function render(): void {
           </div>
         </div>
         <div class="badges">
-          <span class="badge">v1.2.3</span>
+          <span class="badge">v1.2.4</span>
           <span class="badge">iOS JPG + MOV</span>
           <span class="badge">Android / 鸿蒙动态照片</span>
           <span class="badge">ZIP 分类导出</span>
